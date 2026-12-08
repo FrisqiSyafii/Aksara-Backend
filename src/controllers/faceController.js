@@ -1,12 +1,19 @@
+
 const pool = require("../config/database");
 const axios = require("axios");
 
-const { encryptEmbedding, decryptEmbedding } = require("../utils/crypto");
+const {
+  encryptEmbedding,
+  decryptEmbedding,
+} = require("../utils/crypto");
 
 const {
   getCurrentDateTime,
   getAttendanceStatus,
 } = require("../utils/attendanceTime");
+
+const FACE_SERVICE_URL = "http://127.0.0.1:8001";
+const FACE_THRESHOLD = 0.45;
 
 const validId = (value) =>
   Number.isSafeInteger(Number(value)) && Number(value) > 0;
@@ -77,8 +84,9 @@ const getFaceStatus = async (req, res) => {
       });
     }
 
-    return res.json({
+    return res.status(200).json({
       success: true,
+      message: "Status wajah berhasil diambil.",
       data: rows[0],
     });
   } catch (error) {
@@ -97,7 +105,9 @@ const getFaceStatus = async (req, res) => {
 
 const deleteFace = async (req, res) => {
   try {
-    if (!validId(req.params.id)) {
+    const { id } = req.params;
+
+    if (!validId(id)) {
       return res.status(400).json({
         success: false,
         message: "ID siswa tidak valid.",
@@ -111,7 +121,7 @@ const deleteFace = async (req, res) => {
       WHERE id = ?
       LIMIT 1
       `,
-      [req.params.id]
+      [id]
     );
 
     if (!students.length) {
@@ -126,10 +136,10 @@ const deleteFace = async (req, res) => {
       DELETE FROM student_face_profiles
       WHERE student_id = ?
       `,
-      [req.params.id]
+      [id]
     );
 
-    return res.json({
+    return res.status(200).json({
       success: true,
       message: result.affectedRows
         ? "Profil wajah berhasil dihapus."
@@ -150,12 +160,12 @@ const deleteFace = async (req, res) => {
 
 // ========================================
 // POST PENDAFTARAN WAJAH
-// BELUM TERHUBUNG DENGAN MODEL ML
 // ========================================
 
 const enrollFace = async (req, res) => {
   try {
     const { id } = req.params;
+    const { image } = req.body;
 
     if (!validId(id)) {
       return res.status(400).json({
@@ -164,8 +174,6 @@ const enrollFace = async (req, res) => {
       });
     }
 
-    const { image } = req.body;
-
     if (!image) {
       return res.status(400).json({
         success: false,
@@ -173,15 +181,13 @@ const enrollFace = async (req, res) => {
       });
     }
 
-    // cek siswa
-
     const [students] = await pool.execute(
       `
-        SELECT id,nama
-        FROM students
-        WHERE id = ?
-        LIMIT 1
-        `,
+      SELECT id, nama
+      FROM students
+      WHERE id = ?
+      LIMIT 1
+      `,
       [id]
     );
 
@@ -192,28 +198,23 @@ const enrollFace = async (req, res) => {
       });
     }
 
-    // kirim ke FastAPI
+    const response = await axios.post(
+      `${FACE_SERVICE_URL}/analyze`,
+      { image },
+      { timeout: 30000 }
+    );
 
-    const response = await axios.post("http://127.0.0.1:8001/analyze", {
-      image,
-    });
-
-    if (!response.data.success) {
-      return res.status(400).json({
+    if (!response.data?.success || !response.data?.data?.embedding) {
+      return res.status(422).json({
         success: false,
-        message: "Wajah gagal dianalisis.",
+        message: response.data?.message || "Wajah gagal dianalisis.",
       });
     }
 
     const embedding = response.data.data.embedding;
-
     const modelVersion = response.data.data.model_version;
 
-    // encrypt embedding
-
     const encrypted = encryptEmbedding(embedding);
-
-    // hapus jika sudah ada
 
     await pool.execute(
       `
@@ -222,8 +223,6 @@ const enrollFace = async (req, res) => {
       `,
       [id]
     );
-
-    // simpan wajah baru
 
     await pool.execute(
       `
@@ -239,309 +238,310 @@ const enrollFace = async (req, res) => {
       [id, encrypted, modelVersion]
     );
 
-    return res.json({
+    return res.status(201).json({
       success: true,
-
       message: "Profil wajah berhasil didaftarkan.",
-
       data: {
         student_id: Number(id),
-
         wajah_terdaftar: true,
-
         model_version: modelVersion,
-
         registered_at: new Date(),
       },
     });
   } catch (error) {
     console.error("Enroll face error:", error);
 
+    if (error.code === "ECONNREFUSED" || error.code === "ECONNABORTED") {
+      return res.status(503).json({
+        success: false,
+        message: "Layanan Face Recognition tidak dapat dihubungi.",
+      });
+    }
+
+    if (error.response) {
+      return res.status(422).json({
+        success: false,
+        message:
+          error.response.data?.message ||
+          "Gagal menganalisis wajah.",
+      });
+    }
+
     return res.status(500).json({
       success: false,
-
       message: "Gagal mendaftarkan wajah.",
     });
   }
 };
 
 // ========================================
-// POST ABSENSI WAJAH
-// BELUM TERHUBUNG DENGAN MODEL ML
-// ========================================
-
-// ========================================
-// ABSENSI WAJAH OTOMATIS
+// POST ABSENSI WAJAH OTOMATIS
 // ========================================
 
 const faceAttendance = async (req, res) => {
   try {
     const { image } = req.body;
 
+    // 1. VALIDASI GAMBAR
+
     if (!image) {
       return res.status(400).json({
         success: false,
-
         message: "Gambar wajah wajib dikirim.",
       });
     }
 
-    // ========================================
-    // 1. ANALYZE WAJAH DARI FASTAPI
-    // ========================================
+    // 2. ANALYZE WAJAH DARI FASTAPI
 
-    const faceResponse = await axios.post(
-      "http://127.0.0.1:8001/analyze",
+    let faceResponse;
 
-      {
-        image,
+    try {
+      faceResponse = await axios.post(
+        `${FACE_SERVICE_URL}/analyze`,
+        { image },
+        { timeout: 30000 }
+      );
+    } catch (error) {
+      console.error("Face service error:", error.message);
+
+      if (error.code === "ECONNREFUSED" || error.code === "ECONNABORTED") {
+        return res.status(503).json({
+          success: false,
+          message: "Layanan Face Recognition sedang tidak tersedia.",
+        });
       }
-    );
 
-    if (!faceResponse.data.success) {
-      return res.status(400).json({
+      if (error.response) {
+        return res.status(422).json({
+          success: false,
+          message:
+            error.response.data?.message ||
+            "Gagal mendeteksi wajah.",
+        });
+      }
+
+      throw error;
+    }
+
+    if (!faceResponse.data?.success) {
+      return res.status(422).json({
         success: false,
-
-        message: "Wajah tidak terdeteksi.",
+        message:
+          faceResponse.data?.message ||
+          "Wajah tidak terdeteksi. Posisikan wajah di depan kamera.",
       });
     }
 
-    const inputEmbedding = faceResponse.data.data.embedding;
+    const inputEmbedding = faceResponse.data?.data?.embedding;
 
-    // ========================================
-    // 2. AMBIL SEMUA PROFIL WAJAH SISWA
-    // ========================================
+    if (!Array.isArray(inputEmbedding) || inputEmbedding.length === 0) {
+      return res.status(422).json({
+        success: false,
+        message: "Data fitur wajah tidak valid.",
+      });
+    }
+
+    // 3. AMBIL PROFIL WAJAH SISWA
 
     const [profiles] = await pool.execute(
       `
-SELECT
-
-fp.student_id,
-
-fp.embedding_encrypted,
-
-s.nis,
-
-s.nama,
-
-s.kelas_id,
-
-c.nama_kelas
-
-FROM student_face_profiles fp
-
-
-INNER JOIN students s
-
-ON fp.student_id = s.id
-
-
-INNER JOIN classes c
-
-ON s.kelas_id = c.id
-
-`
+      SELECT
+        fp.student_id,
+        fp.embedding_encrypted,
+        s.nis,
+        s.nama,
+        s.kelas_id,
+        c.nama_kelas
+      FROM student_face_profiles fp
+      INNER JOIN students s
+        ON fp.student_id = s.id
+      INNER JOIN classes c
+        ON s.kelas_id = c.id
+      `
     );
 
     if (profiles.length === 0) {
       return res.status(404).json({
         success: false,
-
-        message: "Belum ada data wajah siswa.",
+        message: "Belum ada data wajah siswa yang terdaftar.",
       });
     }
 
-    // ========================================
-    // 3. CARI SIMILARITY TERTINGGI
-    // ========================================
+    // 4. CARI KECocokan WAJAH
 
     let bestMatch = null;
-
     let highestScore = 0;
 
     for (const profile of profiles) {
-      const storedEmbedding = decryptEmbedding(profile.embedding_encrypted);
+      let storedEmbedding;
+
+      try {
+        storedEmbedding = decryptEmbedding(
+          profile.embedding_encrypted
+        );
+      } catch (error) {
+        console.error(
+          `Gagal membaca embedding siswa ${profile.student_id}:`,
+          error
+        );
+
+        continue;
+      }
 
       const score = cosineSimilarity(
         inputEmbedding,
-
         storedEmbedding
       );
 
       if (score > highestScore) {
         highestScore = score;
-
         bestMatch = profile;
       }
     }
 
-    // ========================================
-    // THRESHOLD
-    // ========================================
+    // 5. VERIFIKASI THRESHOLD
 
-    const threshold = 0.45;
-
-    if (!bestMatch || highestScore < threshold) {
+    if (!bestMatch || highestScore < FACE_THRESHOLD) {
       return res.status(401).json({
         success: false,
-
-        message: "Wajah tidak dikenali.",
-
+        message: "Wajah tidak dikenali. Silakan coba kembali.",
         data: {
           similarity: Number(highestScore.toFixed(4)),
+          threshold: FACE_THRESHOLD,
         },
       });
     }
 
-    // ========================================
-    // 4. CEK DUPLIKAT ABSEN
-    // ========================================
+    // 6. AMBIL WAKTU SERVER
 
     const { tanggal, jam } = getCurrentDateTime();
 
+    // 7. CEK ABSENSI GANDA
+
     const [existing] = await pool.execute(
       `
-SELECT id
-
-FROM attendance
-
-WHERE student_id = ?
-
-AND tanggal = ?
-
-AND subject_id IS NULL
-
-LIMIT 1
-
-`,
-
+      SELECT id
+      FROM attendance
+      WHERE student_id = ?
+        AND tanggal = ?
+        AND subject_id IS NULL
+      LIMIT 1
+      `,
       [bestMatch.student_id, tanggal]
     );
 
     if (existing.length > 0) {
       return res.status(409).json({
         success: false,
-
         message: "Siswa sudah melakukan absensi hari ini.",
-
         data: {
-          student: bestMatch,
+          student: {
+            id: bestMatch.student_id,
+            nis: bestMatch.nis,
+            nama: bestMatch.nama,
+            nama_kelas: bestMatch.nama_kelas,
+          },
           similarity: Number(highestScore.toFixed(4)),
         },
       });
     }
 
-    // ========================================
-    // 5. STATUS HADIR / TERLAMBAT
-    // ========================================
+    // 8. AMBIL PENGATURAN SEKOLAH
 
     const [settings] = await pool.execute(
       `
-SELECT
-
-jam_masuk,
-
-batas_terlambat
-
-FROM settings
-
-ORDER BY id ASC
-
-LIMIT 1
-
-`
+      SELECT
+        jam_masuk,
+        batas_terlambat
+      FROM settings
+      ORDER BY id ASC
+      LIMIT 1
+      `
     );
 
-    let status = "hadir";
-
-    if (settings.length) {
-      status = getAttendanceStatus(
-        jam,
-
-        settings[0].jam_masuk,
-
-        settings[0].batas_terlambat
-      );
+    if (!settings.length) {
+      return res.status(400).json({
+        success: false,
+        message: "Pengaturan sekolah belum tersedia.",
+      });
     }
 
-    // ========================================
-    // 6. SIMPAN ABSENSI
-    // ========================================
+    const status = getAttendanceStatus(
+      jam,
+      settings[0].jam_masuk,
+      settings[0].batas_terlambat
+    );
+
+    // 9. SIMPAN ABSENSI
 
     const [result] = await pool.execute(
       `
-INSERT INTO attendance
-
-(
-
-student_id,
-
-subject_id,
-
-tanggal,
-
-jam,
-
-status,
-
-keterangan,
-
-scanned_by
-
-)
-
-VALUES
-
-(?,NULL,?,?,?,NULL,?)
-
-`,
-
-      [bestMatch.student_id, tanggal, jam, status, req.user.id]
+      INSERT INTO attendance
+      (
+        student_id,
+        subject_id,
+        tanggal,
+        jam,
+        status,
+        keterangan,
+        scanned_by
+      )
+      VALUES (?, NULL, ?, ?, ?, NULL, ?)
+      `,
+      [
+        bestMatch.student_id,
+        tanggal,
+        jam,
+        status,
+        req.user.id,
+      ]
     );
+
+    // 10. RESPONS BERHASIL
 
     return res.status(201).json({
       success: true,
-
-      message: "Absensi wajah berhasil.",
-
+      message: "Absensi wajah berhasil disimpan.",
       data: {
         student: {
           id: bestMatch.student_id,
-
           nis: bestMatch.nis,
-
           nama: bestMatch.nama,
-
           nama_kelas: bestMatch.nama_kelas,
         },
-
         attendance: {
           id: result.insertId,
-
           tanggal,
-
           jam,
-
           status,
         },
-
         verification: {
           similarity: Number(highestScore.toFixed(4)),
-
-          threshold,
+          threshold: FACE_THRESHOLD,
         },
       },
     });
+
   } catch (error) {
     console.error("Face attendance error:", error);
 
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({
+        success: false,
+        message: "Absensi siswa sudah tercatat hari ini.",
+      });
+    }
+
     return res.status(500).json({
       success: false,
-
-      message: "Gagal melakukan absensi wajah.",
+      message: "Terjadi kesalahan saat menyimpan absensi wajah.",
     });
   }
 };
+
+// ========================================
+// EXPORT CONTROLLER
+// ========================================
 
 module.exports = {
   getFaceStatus,

@@ -1,3 +1,4 @@
+
 const express = require("express");
 
 const verifyToken = require("../middleware/authMiddleware");
@@ -10,23 +11,22 @@ const {
   faceAttendance,
 } = require("../controllers/faceController");
 
-
 const router = express.Router();
 
+// ========================================
+// TEST FACE ROUTE
+// ========================================
+router.get("/test", (req, res) => {
+  res.json({
+    success: true,
+    message: "Face route aktif",
+  });
+});
 
-// TEST
-router.get(
-  "/test",
-  (req, res) => {
-    res.json({
-      success: true,
-      message: "Face route aktif",
-    });
-  }
-);
-
-
-// STATUS WAJAH SISWA
+// ========================================
+// STATUS PENDAFTARAN WAJAH
+// ADMIN
+// ========================================
 router.get(
   "/students/:id/status",
   verifyToken,
@@ -34,8 +34,10 @@ router.get(
   getFaceStatus
 );
 
-
-// DAFTAR WAJAH
+// ========================================
+// PENDAFTARAN WAJAH SISWA
+// ADMIN
+// ========================================
 router.post(
   "/students/:id/enroll",
   verifyToken,
@@ -43,8 +45,10 @@ router.post(
   enrollFace
 );
 
-
-// HAPUS WAJAH
+// ========================================
+// HAPUS DATA WAJAH SISWA
+// ADMIN
+// ========================================
 router.delete(
   "/students/:id",
   verifyToken,
@@ -52,14 +56,15 @@ router.delete(
   deleteFace
 );
 
-
+// ========================================
 // ABSENSI WAJAH
+// ADMIN DAN GURU
+// ========================================
 router.post(
   "/attendance",
   verifyToken,
   allowRoles("admin", "guru"),
   faceAttendance
 );
-
 
 module.exports = router;

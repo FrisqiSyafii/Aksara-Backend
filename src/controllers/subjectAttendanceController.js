@@ -173,7 +173,7 @@ const getSchedules = async (req, res) => {
         FIELD(
           cs.hari,
           'senin', 'selasa', 'rabu',
-          'kamis', 'jumat', 'sabtu'
+          'kamis', 'jumat', 'sabtu', 'minggu'
         ),
         cs.jam_mulai
     `
