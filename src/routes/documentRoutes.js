@@ -11,7 +11,7 @@ const {
   approveDocument,
   rejectDocument,
   verifyDocument,
-} = require("../controllers/documentController");
+} = require("../controllers/documentcontroller");
 
 const router = express.Router();
 
